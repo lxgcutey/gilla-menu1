@@ -1,0 +1,678 @@
+name: build-apk
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: "8.0.x"
+
+      - name: Get base APK
+        run: |
+          mkdir -p apk
+          if [ -f apk/gilla.apk ]; then
+            echo "using uploaded APK"
+          else
+            curl -fL --retry 3 -o apk/gilla.apk "${{ vars.GILLA_APK_URL }}"
+          fi
+          file apk/gilla.apk
+          unzip -l apk/gilla.apk | grep -q AndroidManifest.xml || { echo "::error::not a valid APK"; exit 1; }
+
+      - name: Write project
+        run: |
+          mkdir -p src
+          cat > src/GillaMenu.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk">
+            <PropertyGroup>
+              <TargetFramework>net6.0</TargetFramework>
+              <AssemblyName>GillaMenu</AssemblyName>
+              <RootNamespace>GillaMenu</RootNamespace>
+              <LangVersion>latest</LangVersion>
+              <Nullable>disable</Nullable>
+              <NoWarn>MSB3277;CS0169;CS0414</NoWarn>
+            </PropertyGroup>
+            <ItemGroup>
+              <PackageReference Include="MelonLoader" Version="0.6.*" />
+              <PackageReference Include="UnityEngine.Modules" Version="2019.4.*" />
+            </ItemGroup>
+          </Project>
+          EOF
+
+          cat > src/GillaMenu.cs <<'EOF'
+          using System;
+          using System.Collections.Generic;
+          using MelonLoader;
+          using UnityEngine;
+          using UnityEngine.XR;
+
+          [assembly: MelonInfo(typeof(GillaMenu.Main), "Gilla Menu", "1.0.0", "venice")]
+          [assembly: MelonGame(null, null)]
+
+          namespace GillaMenu
+          {
+              public class Main : MelonMod
+              {
+                  public readonly Features F = new Features();
+                  Menu menu;
+
+                  public override void OnInitializeMelon() => MelonLogger.Msg("Gilla Menu ready. Left Y = menu.");
+
+                  public override void OnUpdate()
+                  {
+                      InputX.Tick();
+                      if (menu == null)
+                      {
+                          if (Camera.main == null) return;
+                          menu = new Menu(F);
+                          menu.Build();
+                      }
+                      if (InputX.YPressed) menu.Toggle();
+                      menu.Tick();
+                      F.Tick();
+                  }
+
+                  public override void OnLateUpdate() => F.LateTick();
+              }
+
+              public static class InputX
+              {
+                  static InputDevice L, R;
+                  static bool _y, _st, _tr;
+                  public static bool YPressed, StickClick, TriggerDown, RGrip;
+                  public static Vector2 LStick;
+                  public static Vector3 LPos, RPos;
+                  public static Quaternion LRot, RRot;
+
+                  public static void Tick()
+                  {
+                      if (!L.isValid) L = InputDevices.GetDeviceAtXRNode(XRNode.LeftHand);
+                      if (!R.isValid) R = InputDevices.GetDeviceAtXRNode(XRNode.RightHand);
+
+                      bool y = false, st = false, tr = false;
+                      float grip = 0f;
+
+                      L.TryGetFeatureValue(CommonUsages.secondaryButton, out y);
+                      L.TryGetFeatureValue(CommonUsages.primary2DAxisClick, out st);
+                      R.TryGetFeatureValue(CommonUsages.triggerButton, out tr);
+                      R.TryGetFeatureValue(CommonUsages.grip, out grip);
+
+                      YPressed = y && !_y;
+                      StickClick = st && !_st;
+                      TriggerDown = tr && !_tr;
+                      RGrip = grip > 0.6f;
+                      _y = y; _st = st; _tr = tr;
+
+                      L.TryGetFeatureValue(CommonUsages.primary2DAxis, out LStick);
+                      L.TryGetFeatureValue(CommonUsages.devicePosition, out LPos);
+                      L.TryGetFeatureValue(CommonUsages.deviceRotation, out LRot);
+                      R.TryGetFeatureValue(CommonUsages.devicePosition, out RPos);
+                      R.TryGetFeatureValue(CommonUsages.deviceRotation, out RRot);
+                  }
+              }
+
+              public static class Haptic
+              {
+                  public static void Pulse(XRNode n, float amp, float dur)
+                  {
+                      var d = InputDevices.GetDeviceAtXRNode(n);
+                      HapticCapabilities cap;
+                      if (d.TryGetHapticCapabilities(out cap) && cap.supportsImpulse)
+                          d.SendHapticImpulse(0, amp, dur);
+                  }
+              }
+
+              public static class Rig
+              {
+                  static Type rigType;
+                  static readonly List<Component> found = new List<Component>();
+                  static float nextScan;
+
+                  public static Type Type
+                  {
+                      get
+                      {
+                          if (rigType != null) return rigType;
+                          foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
+                          {
+                              Type[] ts;
+                              try { ts = asm.GetTypes(); } catch { continue; }
+                              foreach (var t in ts)
+                              {
+                                  if (t == null || !typeof(Component).IsAssignableFrom(t)) continue;
+                                  string n = t.Name;
+                                  if (n == "VRRig" || n == "GillaRig" || n == "PlayerRig" || n == "Rig")
+                                  { rigType = t; return t; }
+                                  if (n.EndsWith("Rig") && !n.Contains("Rigidbody") && !n.Contains("RigBuilder"))
+                                  { rigType = t; return t; }
+                              }
+                          }
+                          return null;
+                      }
+                  }
+
+                  public static List<Component> All
+                  {
+                      get
+                      {
+                          if (Time.time < nextScan && found.Count > 0) return found;
+                          nextScan = Time.time + 1f;
+                          found.Clear();
+                          var t = Type;
+                          if (t == null) return found;
+                          try
+                          {
+                              var objs = Resources.FindObjectsOfTypeAll(t);
+                              foreach (var o in objs)
+                              {
+                                  var c = o as Component;
+                                  if (c != null && c.transform != null) found.Add(c);
+                              }
+                          }
+                          catch { }
+                          return found;
+                      }
+                  }
+
+                  public static Transform LocalRig()
+                  {
+                      var cam = Camera.main;
+                      if (cam == null) return null;
+                      Transform best = null;
+                      float bestD = float.MaxValue;
+                      foreach (var c in All)
+                      {
+                          if (c == null) continue;
+                          float d = (c.transform.position - cam.transform.position).sqrMagnitude;
+                          if (d < bestD) { bestD = d; best = c.transform; }
+                      }
+                      return best;
+                  }
+
+                  public static bool IsLocal(Transform t)
+                  {
+                      var local = LocalRig();
+                      if (local == null || t == null) return false;
+                      return t.root == local.root;
+                  }
+
+                  public static Transform Hand(bool right)
+                  {
+                      var local = LocalRig();
+                      if (local == null) return null;
+                      var hands = DeepFindAll(local, "hand");
+                      if (hands.Count == 0) return null;
+                      Transform pick = hands[0];
+                      foreach (var h in hands)
+                      {
+                          string n = h.name.ToLowerInvariant();
+                          if (right && n.Contains("right")) { pick = h; break; }
+                          if (!right && n.Contains("left")) { pick = h; break; }
+                      }
+                      return pick;
+                  }
+
+                  public static Vector3 HandWorldPos(bool right)
+                  {
+                      var h = Hand(right);
+                      if (h != null) return h.position;
+                      var o = Origin();
+                      if (o == null) return Vector3.zero;
+                      return o.TransformPoint(right ? InputX.RPos : InputX.LPos);
+                  }
+
+                  public static Transform Origin()
+                  {
+                      var cam = Camera.main;
+                      if (cam == null) return null;
+                      var t = cam.transform;
+                      while (t.parent != null) t = t.parent;
+                      return t;
+                  }
+
+                  public static List<Transform> DeepFindAll(Transform root, string token)
+                  {
+                      var hits = new List<Transform>();
+                      if (root == null) return hits;
+                      var stack = new Stack<Transform>();
+                      stack.Push(root);
+                      while (stack.Count > 0)
+                      {
+                          var t = stack.Pop();
+                          if (t == null) continue;
+                          if (t.name.ToLowerInvariant().Contains(token)) hits.Add(t);
+                          for (int i = 0; i < t.childCount; i++) stack.Push(t.GetChild(i));
+                      }
+                      return hits;
+                  }
+              }
+
+              public class Features
+              {
+                  public bool fly, longArms, noclip, ghost, kickGun, grabBacks;
+                  public float flySpeed = 2.5f;
+                  public float kickForce = 14f;
+
+                  readonly List<Transform> armBones = new List<Transform>();
+                  readonly List<Vector3> armScale = new List<Vector3>();
+                  readonly List<Collider> noCol = new List<Collider>();
+                  readonly List<bool> noColState = new List<bool>();
+                  readonly List<Renderer> ghosted = new List<Renderer>();
+                  readonly List<Material[]> ghostOrig = new List<Material[]>();
+
+                  bool armsOn, colOff, ghostOn;
+                  float kickCd, hapCd;
+                  Material ghostMat;
+                  Transform held;
+                  bool hasHeld;
+
+                  public void Tick()
+                  {
+                      var rig = Rig.LocalRig();
+                      if (rig == null) return;
+
+                      var head = Camera.main != null ? Camera.main.transform : null;
+                      var origin = Rig.Origin();
+
+                      hapCd -= Time.deltaTime;
+                      if (fly && InputX.RGrip && head != null && origin != null)
+                      {
+                          origin.position += head.forward * (flySpeed * Time.deltaTime);
+                          if (hapCd <= 0f) { Haptic.Pulse(XRNode.RightHand, 0.12f, 0.02f); hapCd = 0.1f; }
+                      }
+
+                      SetArms(longArms);
+                      SetColliders(noclip || ghost);
+                      SetGhost(ghost);
+
+                      kickCd -= Time.deltaTime;
+                      if (InputX.TriggerDown && kickCd <= 0f)
+                      {
+                          kickCd = 0.18f;
+                          if (hasHeld) Release();
+                          else Fire();
+                      }
+                  }
+
+                  public void LateTick()
+                  {
+                      if (!hasHeld || held == null) return;
+                      var h = Rig.Hand(true);
+                      if (h == null) return;
+                      held.position = h.position + h.forward * 0.12f;
+                      held.rotation = h.rotation;
+                  }
+
+                  void Fire()
+                  {
+                      if (!kickGun && !grabBacks) return;
+                      RaycastHit hit;
+                      if (!Cast(out hit)) return;
+                      if (grabBacks && TryGrab(hit)) return;
+
+                      if (kickGun)
+                      {
+                          var dir = (hit.point - Rig.HandWorldPos(true)).normalized;
+                          var rb = hit.collider.attachedRigidbody;
+                          if (rb == null) rb = hit.collider.GetComponentInParent<Rigidbody>();
+                          if (rb != null)
+                          {
+                              rb.AddForce(dir * kickForce, ForceMode.VelocityChange);
+                              Haptic.Pulse(XRNode.RightHand, 0.5f, 0.06f);
+                          }
+                          else Haptic.Pulse(XRNode.RightHand, 0.2f, 0.03f);
+                      }
+                  }
+
+                  bool Cast(out RaycastHit hit)
+                  {
+                      hit = default;
+                      var origin = Rig.Origin();
+                      if (origin == null) return false;
+                      Vector3 o = origin.TransformPoint(InputX.RPos);
+                      Vector3 d = origin.rotation * (InputX.RRot * Vector3.forward);
+                      return Physics.Raycast(o, d, out hit, 60f, ~0, QueryTriggerInteraction.Collide);
+                  }
+
+                  bool TryGrab(RaycastHit hit)
+                  {
+                      Transform t = hit.collider.transform;
+                      for (int i = 0; i < 8 && t != null; i++)
+                      {
+                          string n = t.name.ToLowerInvariant();
+                          if (n.Contains("backpack") || n.Contains("back pack") || n.Contains("bag") || HasGrabComp(t))
+                          {
+                              if (Rig.IsLocal(t)) return false;
+                              held = t;
+                              hasHeld = true;
+                              held.SetParent(null, true);
+                              Haptic.Pulse(XRNode.RightHand, 0.8f, 0.08f);
+                              return true;
+                          }
+                          t = t.parent;
+                      }
+                      return false;
+                  }
+
+                  static bool HasGrabComp(Transform t)
+                  {
+                      var comps = t.GetComponents<Component>();
+                      foreach (var c in comps)
+                      {
+                          if (c == null) continue;
+                          string n = c.GetType().Name.ToLowerInvariant();
+                          if (n.Contains("grab") || n.Contains("backpack")) return true;
+                      }
+                      return false;
+                  }
+
+                  void Release()
+                  {
+                      hasHeld = false;
+                      held = null;
+                      Haptic.Pulse(XRNode.RightHand, 0.3f, 0.04f);
+                  }
+
+                  void SetArms(bool on)
+                  {
+                      if (on == armsOn) return;
+                      armsOn = on;
+                      if (on)
+                      {
+                          var rig = Rig.LocalRig();
+                          if (rig == null) { armsOn = false; return; }
+                          foreach (var t in Rig.DeepFindAll(rig, "arm"))
+                          {
+                              if (t.name.ToLowerInvariant().Contains("fore")) continue;
+                              armBones.Add(t);
+                              armScale.Add(t.localScale);
+                              t.localScale = t.localScale * 1.8f;
+                          }
+                      }
+                      else
+                      {
+                          for (int i = 0; i < armBones.Count; i++)
+                              if (armBones[i] != null) armBones[i].localScale = armScale[i];
+                          armBones.Clear();
+                          armScale.Clear();
+                      }
+                  }
+
+                  void SetColliders(bool off)
+                  {
+                      if (off == colOff) return;
+                      colOff = off;
+                      var rig = Rig.LocalRig();
+                      if (rig == null) { colOff = !off; return; }
+
+                      if (off)
+                      {
+                          foreach (var c in rig.GetComponentsInChildren<Collider>(true))
+                          {
+                              noCol.Add(c);
+                              noColState.Add(c.enabled);
+                              c.enabled = false;
+                          }
+                      }
+                      else
+                      {
+                          for (int i = 0; i < noCol.Count; i++)
+                              if (noCol[i] != null) noCol[i].enabled = noColState[i];
+                          noCol.Clear();
+                          noColState.Clear();
+                      }
+                  }
+
+                  void SetGhost(bool on)
+                  {
+                      if (on == ghostOn) return;
+                      ghostOn = on;
+                      var rig = Rig.LocalRig();
+                      if (rig == null) { ghostOn = !on; return; }
+
+                      if (on)
+                      {
+                          if (ghostMat == null)
+                          {
+                              ghostMat = new Material(Shader.Find("Sprites/Default"));
+                              ghostMat.color = new Color(0.55f, 0.95f, 1f, 0.25f);
+                          }
+                          foreach (var r in rig.GetComponentsInChildren<Renderer>(true))
+                          {
+                              ghosted.Add(r);
+                              ghostOrig.Add(r.materials);
+                              var arr = new Material[r.materials.Length];
+                              for (int i = 0; i < arr.Length; i++) arr[i] = ghostMat;
+                              r.materials = arr;
+                          }
+                      }
+                      else
+                      {
+                          for (int i = 0; i < ghosted.Count; i++)
+                              if (ghosted[i] != null) ghosted[i].materials = ghostOrig[i];
+                          ghosted.Clear();
+                          ghostOrig.Clear();
+                      }
+                  }
+
+                  public void ResetAll()
+                  {
+                      fly = longArms = noclip = ghost = kickGun = grabBacks = false;
+                      SetArms(false);
+                      SetColliders(false);
+                      SetGhost(false);
+                      if (hasHeld) Release();
+                  }
+              }
+
+              public class Menu
+              {
+                  class Row
+                  {
+                      public Func<string> Text;
+                      public Action Press;
+                      public MeshRenderer Bg;
+                      public TextMesh Label;
+                      public bool Value;
+                  }
+
+                  readonly Features f;
+                  readonly List<Row> rows = new List<Row>();
+                  GameObject root;
+                  int cursor;
+                  bool open;
+                  float navCd;
+
+                  static readonly Color BgCol = new Color32(0x18, 0x0C, 0x2A, 235);
+                  static readonly Color Edge = new Color32(0x9B, 0x5B, 0xFF, 255);
+                  static readonly Color Btn = new Color32(0x2C, 0x17, 0x4D, 235);
+                  static readonly Color Hi = new Color32(0xC2, 0x8A, 0xFF, 255);
+                  static readonly Color Val = new Color32(0x3D, 0xE0, 0x8A, 235);
+
+                  public Menu(Features feats) { f = feats; }
+
+                  public void Toggle()
+                  {
+                      open = !open;
+                      root.SetActive(open);
+                      Haptic.Pulse(XRNode.LeftHand, 0.4f, 0.03f);
+                  }
+
+                  public void Build()
+                  {
+                      root = new GameObject("GillaMenuRoot");
+                      root.SetActive(false);
+                      Panel();
+
+                      Header("GILLA", 0.44f, 0.16f, Color.white);
+                      Header("standalone", 0.395f, 0.06f, Hi);
+
+                      Add(() => "Fly (hold R grip)", () => f.fly = !f.fly, 0.31f);
+                      Add(() => "Fly Speed " + f.flySpeed.ToString("0.0"), CycleSpeed, 0.255f, true);
+                      Add(() => "Long Arms", () => f.longArms = !f.longArms, 0.20f);
+                      Add(() => "Noclip", () => f.noclip = !f.noclip, 0.145f);
+                      Add(() => "Ghost Mikey", () => f.ghost = !f.ghost, 0.09f);
+                      Add(() => "Kick Gun (R trig)", () => f.kickGun = !f.kickGun, 0.035f);
+                      Add(() => "Kick Force " + f.kickForce.ToString("0"), CycleForce, -0.02f, true);
+                      Add(() => "Grab Backpacks", () => f.grabBacks = !f.grabBacks, -0.075f);
+                      Add(() => "Reset All", () => f.ResetAll(), -0.14f);
+                  }
+
+                  void CycleSpeed()
+                  {
+                      f.flySpeed = f.flySpeed < 2f ? 2.5f : f.flySpeed < 3f ? 4f : f.flySpeed < 5f ? 6f : 1.5f;
+                  }
+
+                  void CycleForce()
+                  {
+                      f.kickForce = f.kickForce < 10f ? 14f : f.kickForce < 18f ? 22f : f.kickForce < 28f ? 32f : 8f;
+                  }
+
+                  void Panel()
+                  {
+                      var p = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                      UnityEngine.Object.Destroy(p.GetComponent<Collider>());
+                      p.name = "Panel";
+                      p.transform.SetParent(root.transform, false);
+                      p.transform.localPosition = new Vector3(0f, 0.03f, 0.16f);
+                      p.transform.localRotation = Quaternion.Euler(-32f, -14f, 0f);
+                      p.transform.localScale = new Vector3(0.15f, 0.26f, 1f);
+                      var m = new Material(Shader.Find("Sprites/Default"));
+                      m.color = BgCol;
+                      p.GetComponent<MeshRenderer>().material = m;
+
+                      var e = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                      UnityEngine.Object.Destroy(e.GetComponent<Collider>());
+                      e.transform.SetParent(p.transform, false);
+                      e.transform.localPosition = new Vector3(0f, 0f, 0.002f);
+                      e.transform.localScale = new Vector3(1.06f, 1.04f, 1f);
+                      var em = new Material(Shader.Find("Sprites/Default"));
+                      em.color = Edge;
+                      e.GetComponent<MeshRenderer>().material = em;
+                  }
+
+                  void Header(string s, float y, float size, Color c)
+                  {
+                      var go = new GameObject("hdr");
+                      go.transform.SetParent(root.transform, false);
+                      go.transform.localPosition = new Vector3(0f, y, 0.145f);
+                      go.transform.localScale = Vector3.one * size;
+                      var tm = go.AddComponent<TextMesh>();
+                      tm.text = s;
+                      tm.anchor = TextAnchor.MiddleCenter;
+                      tm.alignment = TextAlignment.Center;
+                      tm.color = c;
+                      tm.characterSize = 0.2f;
+                      tm.fontSize = 64;
+                  }
+
+                  void Add(Func<string> text, Action press, float y, bool valueOnly = false)
+                  {
+                      var bg = GameObject.CreatePrimitive(PrimitiveType.Quad);
+                      UnityEngine.Object.Destroy(bg.GetComponent<Collider>());
+                      bg.transform.SetParent(root.transform, false);
+                      bg.transform.localPosition = new Vector3(0f, y, 0.148f);
+                      bg.transform.localScale = new Vector3(0.135f, 0.042f, 1f);
+                      var mat = new Material(Shader.Find("Sprites/Default"));
+                      mat.color = Btn;
+                      bg.GetComponent<MeshRenderer>().material = mat;
+
+                      var lbl = new GameObject("lbl");
+                      lbl.transform.SetParent(bg.transform, false);
+                      lbl.transform.localPosition = new Vector3(0f, 0f, -0.01f);
+                      lbl.transform.localScale = Vector3.one * 0.42f;
+                      var tm = lbl.AddComponent<TextMesh>();
+                      tm.text = text();
+                      tm.anchor = TextAnchor.MiddleCenter;
+                      tm.alignment = TextAlignment.Center;
+                      tm.color = Color.white;
+                      tm.characterSize = 0.2f;
+                      tm.fontSize = 48;
+
+                      rows.Add(new Row { Text = text, Bg = bg.GetComponent<MeshRenderer>(), Label = tm, Press = press, Value = valueOnly });
+                  }
+
+                  public void Tick()
+                  {
+                      if (!open) return;
+
+                      navCd -= Time.deltaTime;
+                      float y = InputX.LStick.y;
+                      if (navCd <= 0f && Mathf.Abs(y) > 0.6f)
+                      {
+                          cursor = Mathf.Clamp(cursor + (y > 0f ? -1 : 1), 0, rows.Count - 1);
+                          navCd = 0.16f;
+                          Haptic.Pulse(XRNode.LeftHand, 0.2f, 0.02f);
+                      }
+
+                      for (int i = 0; i < rows.Count; i++)
+                      {
+                          var r = rows[i];
+                          bool hi = i == cursor;
+                          r.Label.text = r.Text();
+                          r.Bg.material.color = hi ? Hi : (r.Value ? Val : Btn);
+                      }
+
+                      if (InputX.StickClick) rows[cursor].Press?.Invoke();
+
+                      var h = Rig.Hand(false);
+                      if (h != null)
+                      {
+                          root.transform.position = h.position;
+                          root.transform.rotation = h.rotation;
+                      }
+                  }
+              }
+          }
+          EOF
+
+      - name: Build mod
+        run: dotnet build src/GillaMenu.csproj -c Release -o out
+
+      - name: Inject mod
+        run: |
+          mkdir -p out/assets/Mods out/assets/MelonLoader/Mods
+          cp out/GillaMenu.dll out/assets/Mods/
+          cp out/GillaMenu.dll out/assets/MelonLoader/Mods/
+          cp apk/gilla.apk work.apk
+          cd out && zip -r ../work.apk assets > /dev/null
+
+      - name: Fetch patcher
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p patcher
+          gh release download --repo LemonLoaderX/LemonLoader.Patcher --pattern '*linux*' --dir patcher --clobber
+          cd patcher
+          for f in *; do case "$f" in *.zip) unzip -o "$f" > /dev/null ;; esac; done
+
+      - name: Patch and align
+        run: |
+          BIN=$(find patcher -type f \( -name 'LemonLoader.CLI' -o -name 'LemonLoader.CLI.dll' \) | head -n1)
+          [ -n "$BIN" ] || { echo "::error::patcher CLI missing"; exit 1; }
+          if [[ "$BIN" == *.dll ]]; then RUN="dotnet $BIN"; else chmod +x "$BIN"; RUN="$BIN"; fi
+          $RUN process-apk work.apk --output aligned.apk --align
+
+      - name: Sign
+        run: |
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -n1)
+          keytool -genkeypair -keystore ks.jks -alias g -keyalg RSA -keysize 2048 -validity 10000 \
+            -storepass android -keypass android -dname "CN=GillaMenu" > /dev/null 2>&1
+          $BT/zipalign -f -p 4 aligned.apk u.apk
+          $BT/apksigner sign --ks ks.jks --ks-pass pass:android --out Gilla-Menu.apk u.apk
+
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" Gilla-Menu.apk \
+            --title "Gilla Menu build ${{ github.run_number }}" \
+            --notes "Uninstall normal Gilla first. Then install, launch, press left Y."
