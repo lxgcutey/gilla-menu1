@@ -16,7 +16,7 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-            - name: Get base APK
+      - name: Get base APK
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
