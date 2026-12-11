@@ -21,7 +21,8 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p apk
-          gh release download base --repo lxgcutey/hi --pattern gilla.apk --dir apk --clobber
+          gh release download base --repo "${{ github.repository }}" --pattern '*.apk' --dir apk --clobber
+          mv apk/*.apk apk/gilla.apk
           file apk/gilla.apk
           unzip -l apk/gilla.apk | grep -q AndroidManifest.xml || { echo "::error::not a valid APK"; exit 1; }
 
