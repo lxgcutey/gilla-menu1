@@ -26,6 +26,18 @@ jobs:
           file apk/gilla.apk
           unzip -l apk/gilla.apk | grep -q AndroidManifest.xml || { echo "::error::not a valid APK"; exit 1; }
 
+      - name: Get MelonLoader
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p src/lib ml
+          gh release download --repo LavaGang/MelonLoader --pattern '*x64.zip' --dir ml --clobber
+          for f in ml/*.zip; do unzip -o "$f" -d ml/x > /dev/null; done
+          DLL=$(find ml/x -path '*net6*' -name MelonLoader.dll | head -n1)
+          [ -n "$DLL" ] || DLL=$(find ml/x -name MelonLoader.dll | head -n1)
+          [ -n "$DLL" ] || { echo "::error::MelonLoader.dll not found"; find ml -type f; exit 1; }
+          cp "$DLL" src/lib/MelonLoader.dll
+
       - name: Write project
         run: |
           mkdir -p src
@@ -40,7 +52,10 @@ jobs:
               <NoWarn>MSB3277;CS0169;CS0414</NoWarn>
             </PropertyGroup>
             <ItemGroup>
-              <PackageReference Include="MelonLoader" Version="0.6.*" />
+              <Reference Include="MelonLoader">
+                <HintPath>lib/MelonLoader.dll</HintPath>
+                <Private>false</Private>
+              </Reference>
               <PackageReference Include="UnityEngine.Modules" Version="2019.4.*" />
             </ItemGroup>
           </Project>
