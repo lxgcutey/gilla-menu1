@@ -16,14 +16,12 @@ jobs:
         with:
           dotnet-version: "8.0.x"
 
-      - name: Get base APK
+            - name: Get base APK
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           mkdir -p apk
-          if [ -f apk/gilla.apk ]; then
-            echo "using uploaded APK"
-          else
-            curl -fL --retry 3 -o apk/gilla.apk "${{ vars.GILLA_APK_URL }}"
-          fi
+          gh release download base --repo lxgcutey/hi --pattern gilla.apk --dir apk --clobber
           file apk/gilla.apk
           unzip -l apk/gilla.apk | grep -q AndroidManifest.xml || { echo "::error::not a valid APK"; exit 1; }
 
